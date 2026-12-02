@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { BrainCircuit, CalendarDays, ChevronDown, Clock3, Database, Info } from "lucide-react";
+import { BrainCircuit, CalendarDays, ChevronDown, Clock3, Database, Info, Scale } from "lucide-react";
 
 import { supabase } from "@/integrations/supabase/client";
 import type { Tables } from "@/integrations/supabase/types";
@@ -10,6 +10,16 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useStockData } from "@/hooks/useKrxData";
+import {
+  LOW_LIQUIDITY_VALUE,
+  ROUND_TRIP_COST,
+  buildQuoteMap,
+  openToCloseReturn,
+  summarizeOutcome,
+  type DayQuote,
+  type OutcomeSummary,
+} from "@/lib/modelPredictionOutcome";
 
 type PredictionRun = Tables<"model_prediction_runs">;
 type PredictionCandidate = Tables<"model_prediction_candidates">;
@@ -83,11 +93,26 @@ function formatGeneratedAt(value: string | null | undefined) {
   }).format(parsed);
 }
 
-function formatPercent(value: number | null | undefined) {
+function formatPercent(value: number | null | undefined, digits = 1) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return "-";
   const percentage = Number(value) * 100;
   const sign = percentage > 0 ? "+" : "";
-  return `${sign}${percentage.toFixed(1)}%`;
+  return `${sign}${percentage.toFixed(digits)}%`;
+}
+
+function formatTradeValue(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return "-";
+  if (value >= 1_0000_0000_0000) return `${(value / 1_0000_0000_0000).toFixed(1)}조원`;
+  if (value >= 100_0000_0000) return `${Math.round(value / 1_0000_0000).toLocaleString("ko-KR")}억원`;
+  if (value >= 1_0000_0000) return `${(value / 1_0000_0000).toFixed(1)}억원`;
+  if (value >= 1_0000) return `${Math.round(value / 1_0000).toLocaleString("ko-KR")}만원`;
+  return `${Math.round(value).toLocaleString("ko-KR")}원`;
+}
+
+function compactYmd(value: string | null | undefined) {
+  if (!value) return undefined;
+  const normalized = value.replace(/-/g, "");
+  return /^\d{8}$/.test(normalized) ? normalized : undefined;
 }
 
 function formatPrice(value: number | null | undefined) {
@@ -144,6 +169,32 @@ export function ModelPredictions() {
     [forwardPrices],
   );
   const selectedRun = useMemo(() => runs.find((run) => run.trade_date === selectedDate), [runs, selectedDate]);
+
+  // 실제 결과: 한국거래소 공식 일별 시세로 계산한다 (신호일 거래대금, 다음 거래일 시가·종가).
+  const signalYmd = compactYmd(selectedDate);
+  const nextTradeDate = useMemo(
+    () => forwardPrices.find((row) => row.horizon_day === 1 && row.trade_date)?.trade_date,
+    [forwardPrices],
+  );
+  const nextYmd = compactYmd(nextTradeDate);
+  const signalKospiQuery = useStockData("stk", signalYmd);
+  const signalKosdaqQuery = useStockData("ksq", signalYmd);
+  const nextKospiQuery = useStockData("stk", nextYmd);
+  const nextKosdaqQuery = useStockData("ksq", nextYmd);
+  const signalQuotes = useMemo(
+    () => buildQuoteMap(signalKospiQuery.data, signalKosdaqQuery.data),
+    [signalKospiQuery.data, signalKosdaqQuery.data],
+  );
+  const nextQuotes = useMemo(
+    () => buildQuoteMap(nextKospiQuery.data, nextKosdaqQuery.data),
+    [nextKospiQuery.data, nextKosdaqQuery.data],
+  );
+  const outcome = useMemo(
+    () => summarizeOutcome(candidates.map((candidate) => candidate.ticker), nextQuotes),
+    [candidates, nextQuotes],
+  );
+  const signalQuotesLoading = Boolean(signalYmd) && (signalKospiQuery.isLoading || signalKosdaqQuery.isLoading);
+  const nextQuotesLoading = Boolean(nextYmd) && (nextKospiQuery.isLoading || nextKosdaqQuery.isLoading);
   const isLoading =
     runsQuery.isLoading ||
     (Boolean(selectedDate) && (candidatesQuery.isLoading || forwardPricesQuery.isLoading));
@@ -195,18 +246,28 @@ export function ModelPredictions() {
             <SummaryCard icon={Database} label="모델 학습 기준일" value={formatDate(selectedRun?.model_train_through)} />
           </div>
 
+          <OutcomeCard nextTradeDate={nextTradeDate} loading={nextQuotesLoading} outcome={outcome} />
+
           <Card className="overflow-hidden">
             <CardHeader className="border-b px-4 py-3">
               <CardTitle className="text-sm">예측 순위</CardTitle>
             </CardHeader>
             <CardContent className="p-0">
               <div className="overflow-x-auto">
-                <Table className="min-w-[1580px]">
+                <Table className="min-w-[1840px]">
                   <TableHeader>
                     <TableRow className="bg-muted/40">
                       <TableHead className="w-14 text-center">순위</TableHead>
                       <TableHead className="min-w-40">종목</TableHead>
                       <TableHead className="min-w-44">주요 테마</TableHead>
+                      <TableHead className="min-w-28 text-right">
+                        <span className="block">신호일</span>
+                        <span className="block text-[10px] font-normal text-muted-foreground">거래대금</span>
+                      </TableHead>
+                      <TableHead className="min-w-36 text-right">
+                        <span className="block">다음 거래일</span>
+                        <span className="block text-[10px] font-normal text-muted-foreground">시가→종가</span>
+                      </TableHead>
                       <ForwardHighHead horizon={1} />
                       <ForwardHighHead horizon={2} />
                       <ForwardHighHead horizon={3} />
@@ -232,6 +293,16 @@ export function ModelPredictions() {
                             {candidate.primary_theme_name || "미분류"}
                           </p>
                         </TableCell>
+                        <LiquidityCell
+                          quote={signalQuotes.get(candidate.ticker)}
+                          loading={signalQuotesLoading}
+                          available={signalQuotes.size > 0}
+                        />
+                        <OpenCloseCell
+                          quote={nextQuotes.get(candidate.ticker)}
+                          loading={nextQuotesLoading}
+                          available={Boolean(nextYmd) && nextQuotes.size > 0}
+                        />
                         <ForwardHighCell row={forwardPriceMap.get(`${candidate.ticker}:1`)} />
                         <ForwardHighCell row={forwardPriceMap.get(`${candidate.ticker}:2`)} />
                         <ForwardHighCell row={forwardPriceMap.get(`${candidate.ticker}:3`)} />
@@ -253,7 +324,7 @@ export function ModelPredictions() {
                       </TableRow>
                     ))}
                     {candidates.length === 0 ? (
-                      <TableRow><TableCell colSpan={13} className="h-32 text-center text-muted-foreground">후보 데이터가 없습니다.</TableCell></TableRow>
+                      <TableRow><TableCell colSpan={15} className="h-32 text-center text-muted-foreground">후보 데이터가 없습니다.</TableCell></TableRow>
                     ) : null}
                   </TableBody>
                 </Table>
@@ -326,7 +397,7 @@ function ForwardHighHead({ horizon }: { horizon: number }) {
   return (
     <TableHead className="min-w-32 text-right">
       <span className="block">+{horizon}영업일</span>
-      <span className="block text-[10px] font-normal text-muted-foreground">고가(상승률)</span>
+      <span className="block text-[10px] font-normal text-muted-foreground">고가(신호일 종가 대비)</span>
     </TableHead>
   );
 }
@@ -343,6 +414,125 @@ function ForwardHighCell({ row }: { row: PredictionForwardPrice | undefined }) {
         {formatPercent(row.high_return)}
       </p>
       <p className="mt-0.5 text-[10px] text-muted-foreground">{formatDate(row.trade_date)}</p>
+    </TableCell>
+  );
+}
+
+function OutcomeCard({
+  nextTradeDate,
+  loading,
+  outcome,
+}: {
+  nextTradeDate: string | undefined;
+  loading: boolean;
+  outcome: OutcomeSummary;
+}) {
+  const hasQuotes = outcome.universeCount > 0;
+
+  return (
+    <Card className="border-slate-200 bg-white/95 shadow-sm">
+      <CardHeader className="border-b px-4 py-3">
+        <CardTitle className="flex flex-wrap items-center gap-2 text-sm">
+          <Scale className="h-4 w-4 text-slate-600" />
+          다음 거래일 실제 결과
+          {nextTradeDate ? <Badge variant="secondary">{formatDate(nextTradeDate)}</Badge> : null}
+        </CardTitle>
+        <p className="mt-1 text-xs font-normal text-muted-foreground">
+          다음 거래일 시가에 사서 그날 종가에 판 경우입니다. 한국거래소 공식 시세로 계산하며, 비용은 매도
+          거래세와 수수료를 합친 왕복 {(ROUND_TRIP_COST * 100).toFixed(2)}%입니다.
+        </p>
+      </CardHeader>
+      <CardContent className="p-4">
+        {!nextTradeDate ? (
+          <p className="text-sm text-muted-foreground">다음 거래일이 지나면 표시됩니다.</p>
+        ) : loading ? (
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {Array.from({ length: 4 }).map((_, index) => <Skeleton key={index} className="h-14" />)}
+          </div>
+        ) : !hasQuotes ? (
+          <p className="text-sm text-muted-foreground">
+            한국거래소 시세가 아직 올라오지 않았습니다. 보통 다음 날 아침에 반영됩니다.
+          </p>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <OutcomeStat
+              label="후보 평균"
+              value={outcome.pickMean}
+              note={`오른 종목 ${outcome.pickUpCount}/${outcome.pickCount}`}
+            />
+            <OutcomeStat label="비용 차감 후" value={outcome.pickNetMean} note="거래세·수수료 포함" />
+            <OutcomeStat
+              label="전체 종목 평균"
+              value={outcome.universeMean}
+              note={`코스피·코스닥 ${outcome.universeCount.toLocaleString("ko-KR")}종목`}
+            />
+            <OutcomeStat label="전체 대비" value={outcome.excess} note="후보 평균 − 전체 평균" />
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function OutcomeStat({ label, value, note }: { label: string; value: number | null; note: string }) {
+  return (
+    <div className="rounded-lg border border-slate-100 bg-slate-50/60 px-3 py-2">
+      <p className="text-[11px] font-medium text-muted-foreground">{label}</p>
+      <p className={`mt-0.5 text-lg font-semibold tabular-nums ${percentTone(value)}`}>{formatPercent(value, 2)}</p>
+      <p className="mt-0.5 text-[10px] text-muted-foreground">{note}</p>
+    </div>
+  );
+}
+
+function LiquidityCell({
+  quote,
+  loading,
+  available,
+}: {
+  quote: DayQuote | undefined;
+  loading: boolean;
+  available: boolean;
+}) {
+  if (loading) return <TableCell className="text-right text-xs text-muted-foreground">불러오는 중</TableCell>;
+  if (!available) return <TableCell className="text-right text-xs text-muted-foreground">집계 전</TableCell>;
+  if (!quote) return <TableCell className="text-right text-xs text-muted-foreground">-</TableCell>;
+
+  const isThin = quote.value < LOW_LIQUIDITY_VALUE;
+  return (
+    <TableCell className="text-right tabular-nums">
+      <p className="font-medium text-foreground">{formatTradeValue(quote.value)}</p>
+      {isThin ? (
+        <p className="mt-0.5 text-[10px] font-semibold text-amber-600" title="신호일 거래대금 10억 원 미만">
+          거래 적음
+        </p>
+      ) : null}
+    </TableCell>
+  );
+}
+
+function OpenCloseCell({
+  quote,
+  loading,
+  available,
+}: {
+  quote: DayQuote | undefined;
+  loading: boolean;
+  available: boolean;
+}) {
+  if (loading) return <TableCell className="text-right text-xs text-muted-foreground">불러오는 중</TableCell>;
+  if (!available) return <TableCell className="text-right text-xs text-muted-foreground">집계 전</TableCell>;
+
+  const realized = openToCloseReturn(quote);
+  if (!quote || realized === null) {
+    return <TableCell className="text-right text-xs text-muted-foreground">거래 없음</TableCell>;
+  }
+
+  return (
+    <TableCell className="text-right tabular-nums">
+      <p className={`font-semibold ${percentTone(realized)}`}>{formatPercent(realized, 2)}</p>
+      <p className="mt-0.5 text-[10px] text-muted-foreground">
+        {formatPrice(quote.open)} → {formatPrice(quote.close)}
+      </p>
     </TableCell>
   );
 }
